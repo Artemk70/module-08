@@ -1,0 +1,11 @@
+metrics:
+  - name: ci_requests
+    type: counter
+    size: 1
+  - name: ci_random_value
+    type: gauge
+    size: 2
+    labels:
+      environment:
+        - test
+
