@@ -1,0 +1,178 @@
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS'
+      when: never
+    - if: '$CI_COMMIT_BRANCH'
+
+stages:
+  - lint
+  - build
+  - test-image
+  - deploy
+
+variables:
+  DOCKER_BUILDKIT: "1"
+  DOCKER_HOST: "tcp://docker:2376"
+  DOCKER_TLS_CERTDIR: "/certs"
+  DOCKER_TLS_VERIFY: "1"
+  DOCKER_CERT_PATH: "$DOCKER_TLS_CERTDIR/client"
+
+.pipeline_rules: &pipeline_rules
+  - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+  - if: '$CI_COMMIT_BRANCH'
+
+.docker_job: &docker_job
+  image: docker:27.5.1-cli
+  services:
+    - name: docker:27.5.1-dind
+      alias: docker
+  before_script:
+    - |
+      echo "Waiting for Docker daemon..."
+      for attempt in $(seq 1 30); do
+        if docker info >/dev/null 2>&1; then
+          break
+        fi
+        sleep 2
+      done
+      docker info >/dev/null
+
+lint-dockerfile:
+  stage: lint
+  image: hadolint/hadolint:v2.16.1-debian
+  script:
+    - hadolint Dockerfile
+  rules: *pipeline_rules
+
+build-image:
+  <<: *docker_job
+  stage: build
+  script:
+    - |
+      printf '%s' "$CI_REGISTRY_PASSWORD" | \
+        docker login --username "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
+    - |
+      CACHE_IMAGE="$CI_REGISTRY_IMAGE:buildcache"
+      FULL_IMAGE="$CI_REGISTRY_IMAGE:$CI_COMMIT_SHA"
+
+      docker pull "$CACHE_IMAGE" || echo "Build cache is not available yet"
+      docker build \
+        --pull \
+        --cache-from "$CACHE_IMAGE" \
+        --build-arg BUILDKIT_INLINE_CACHE=1 \
+        --file Dockerfile \
+        --tag "$FULL_IMAGE" \
+        .
+      docker push "$FULL_IMAGE"
+
+      if [ "$PUBLISH_LATEST" = "true" ]; then
+        docker tag "$FULL_IMAGE" "$CI_REGISTRY_IMAGE:latest"
+        docker push "$CI_REGISTRY_IMAGE:latest"
+        IMAGE_REF="$FULL_IMAGE"
+      else
+        docker tag "$FULL_IMAGE" "$CI_REGISTRY_IMAGE:$CI_COMMIT_SHORT_SHA"
+        docker push "$CI_REGISTRY_IMAGE:$CI_COMMIT_SHORT_SHA"
+        IMAGE_REF="$CI_REGISTRY_IMAGE:$CI_COMMIT_SHORT_SHA"
+      fi
+
+      docker tag "$FULL_IMAGE" "$CACHE_IMAGE"
+      docker push "$CACHE_IMAGE"
+      printf 'IMAGE_REF=%s\n' "$IMAGE_REF" > image.env
+      echo "Published image: $IMAGE_REF"
+  artifacts:
+    reports:
+      dotenv: image.env
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      variables:
+        PUBLISH_LATEST: "true"
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      variables:
+        PUBLISH_LATEST: "false"
+    - if: '$CI_COMMIT_BRANCH'
+      variables:
+        PUBLISH_LATEST: "false"
+
+scan-image:
+  stage: test-image
+  image: aquasec/trivy:0.77.0
+  needs:
+    - build-image
+  variables:
+    TRIVY_USERNAME: "$CI_REGISTRY_USER"
+    TRIVY_PASSWORD: "$CI_REGISTRY_PASSWORD"
+  script:
+    - |
+      trivy image \
+        --no-progress \
+        --scanners vuln \
+        --severity HIGH,CRITICAL \
+        --ignore-unfixed \
+        --exit-code 0 \
+        --format table \
+        --output trivy-report.txt \
+        "$IMAGE_REF"
+    - cat trivy-report.txt
+  artifacts:
+    when: always
+    paths:
+      - trivy-report.txt
+    expire_in: 1 week
+  rules: *pipeline_rules
+
+test-image:
+  <<: *docker_job
+  stage: test-image
+  needs:
+    - build-image
+  script:
+    - echo "Testing image: $IMAGE_REF"
+    - docker pull "$IMAGE_REF"
+    - docker run --detach --name dummy-exporter-test "$IMAGE_REF"
+    - |
+      ready="false"
+      for attempt in $(seq 1 30); do
+        if docker exec dummy-exporter-test wget -q -O /dev/null http://127.0.0.1:9510/metrics; then
+          ready="true"
+          break
+        fi
+        sleep 2
+      done
+
+      if [ "$ready" != "true" ]; then
+        echo "Application did not become ready"
+        docker logs dummy-exporter-test
+        exit 1
+      fi
+    - docker exec dummy-exporter-test wget -q -O - http://127.0.0.1:9510/metrics > metrics.txt
+    - grep -q '^dummy_ci_requests' metrics.txt
+    - grep -q '^dummy_ci_random_value' metrics.txt
+    - grep -E '^dummy_ci_(requests|random_value)' metrics.txt
+  after_script:
+    - docker logs dummy-exporter-test || true
+    - docker rm --force dummy-exporter-test || true
+  artifacts:
+    when: always
+    paths:
+      - metrics.txt
+    expire_in: 1 week
+  rules: *pipeline_rules
+
+deploy:
+  stage: deploy
+  image: alpine:3.21
+  needs:
+    - build-image
+    - scan-image
+    - test-image
+  script:
+    - echo "Simulated deployment of $IMAGE_REF to production"
+    - echo "Deployment completed successfully"
+  environment:
+    name: production
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      when: manual
+      allow_failure: false
+
