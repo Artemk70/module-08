@@ -127,7 +127,8 @@ test-image:
   needs:
     - build-image
   script:
-    - echo "Testing image: $IMAGE_REF"
+    - |
+      echo "Testing image: $IMAGE_REF"
     - docker pull "$IMAGE_REF"
     - docker run --detach --name dummy-exporter-test "$IMAGE_REF"
     - |
