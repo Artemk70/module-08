@@ -75,5 +75,5 @@ docker stop dummy-exporter-local
 
 ## Публикация изменений
 
-Изменения упражнения оформляются тремя коммитами в ветке `exercise-2-dummy-exporter-ci` и попадают в `main` через Merge Request.
+Изменения упражнения оформляются отдельными коммитами в ветке `exercise-2-dummy-exporter-ci` и попадают в `main` через Merge Request.
 До merge должны успешно завершиться `lint-dockerfile`, `build-image`, `scan-image` и `test-image`.
