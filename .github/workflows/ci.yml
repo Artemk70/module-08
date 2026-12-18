@@ -1,0 +1,439 @@
+name: Module 08 CI
+
+on:
+  push:
+    branches:
+      - "**"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      deploy:
+        description: "Deploy to production after successful checks"
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: module-08-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  REGISTRY: registry.gitlab.com
+  REGISTRY_IMAGE: registry.gitlab.com/artemk-lab/module-08
+  LOCAL_IMAGE: module-08:${{ github.sha }}
+
+jobs:
+
+  lint:
+    name: Lint Dockerfile
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Run Hadolint
+        run: |
+          docker run --rm \
+            --volume "$PWD:/workspace:ro" \
+            hadolint/hadolint:v2.16.1-debian \
+            /workspace/Dockerfile
+
+  build-and-test:
+    name: Build and local integration test
+    needs: lint
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build Docker image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          tags: ${{ env.LOCAL_IMAGE }}
+          load: true
+          pull: true
+          cache-from: type=gha,scope=module-08-${{ github.ref_name }}
+          cache-to: type=gha,mode=max,scope=module-08-${{ github.ref_name }}
+
+      - name: Test container
+        run: |
+          set -Eeuo pipefail
+
+          CONTAINER=module-08-ci-test
+
+          docker rm --force "$CONTAINER" 2>/dev/null || true
+
+          cleanup() {
+            docker logs "$CONTAINER" || true
+            docker rm --force "$CONTAINER" >/dev/null 2>&1 || true
+          }
+
+          trap cleanup EXIT
+
+          ACTUAL_USER=$(docker image inspect "$LOCAL_IMAGE" \
+            --format '{{.Config.User}}')
+
+          echo "Container user: $ACTUAL_USER"
+
+          test "$ACTUAL_USER" = "65534:65534"
+
+          docker run --detach \
+            --name "$CONTAINER" \
+            "$LOCAL_IMAGE" >/dev/null
+
+          ready=false
+
+          for attempt in $(seq 1 30); do
+            if docker exec "$CONTAINER" \
+              wget -q -O /dev/null \
+              http://127.0.0.1:9510/metrics; then
+              ready=true
+              break
+            fi
+
+            sleep 2
+          done
+
+          if [ "$ready" != "true" ]; then
+            echo "Application readiness check failed after ${attempt} attempts"
+            exit 1
+          fi
+
+          docker exec "$CONTAINER" \
+            wget -q -O - \
+            http://127.0.0.1:9510/metrics > metrics.txt
+
+          grep -q '^# TYPE dummy_ci_requests counter$' metrics.txt
+          grep -q '^# TYPE dummy_ci_random_value gauge$' metrics.txt
+          grep -q 'environment="test"' metrics.txt
+
+          echo "===== VERIFIED METRICS ====="
+          cat metrics.txt
+
+          docker image save \
+            --output image.tar \
+            "$LOCAL_IMAGE"
+
+      - name: Upload image and test evidence
+        uses: actions/upload-artifact@v7
+        with:
+          name: module-08-image
+          path: |
+            image.tar
+            metrics.txt
+          if-no-files-found: error
+          retention-days: 1
+
+  security:
+    name: Trivy vulnerability scan
+    needs: build-and-test
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Download tested image
+        uses: actions/download-artifact@v8
+        with:
+          name: module-08-image
+          path: ./image
+
+      - name: Scan image with Trivy
+        run: |
+          set -Eeuo pipefail
+
+          mkdir -p report
+
+          docker run --rm \
+            --volume "$PWD/image:/input:ro" \
+            --volume "$PWD/report:/report" \
+            aquasec/trivy:0.77.0 \
+            image \
+            --input /input/image.tar \
+            --no-progress \
+            --scanners vuln \
+            --severity HIGH,CRITICAL \
+            --format json \
+            --output /report/trivy-report.json
+
+          test -s report/trivy-report.json
+
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          path = Path("report/trivy-report.json")
+
+          with path.open() as file:
+              report = json.load(file)
+
+          results = report.get("Results") or []
+
+          package_classes = {"os-pkgs", "lang-pkgs"}
+
+          inventory = any(
+              result.get("Class") in package_classes
+              for result in results
+          )
+
+          findings = []
+
+          for result in results:
+              for vulnerability in result.get("Vulnerabilities") or []:
+                  if vulnerability.get("Severity") in {"HIGH", "CRITICAL"}:
+                      findings.append({
+                          "severity": vulnerability.get("Severity"),
+                          "id": vulnerability.get("VulnerabilityID"),
+                          "target": result.get("Target"),
+                          "package": vulnerability.get("PkgName"),
+                          "installed": vulnerability.get("InstalledVersion"),
+                          "fixed": vulnerability.get("FixedVersion") or "unfixed",
+                      })
+
+          summary = []
+
+          if not inventory:
+              status = "INCONCLUSIVE"
+
+              message = (
+                  "Trivy executed, but no supported OS or language "
+                  "package inventory was detected. This is not a "
+                  "clean security assessment."
+              )
+
+              print(f"::warning::{message}")
+              summary.append("### Trivy assessment: INCONCLUSIVE")
+              summary.append("")
+              summary.append(message)
+
+          elif findings:
+              status = "FAIL"
+
+              print(f"::error::Found {len(findings)} HIGH/CRITICAL vulnerabilities.")
+
+              for finding in findings:
+                  print(finding)
+
+              summary.append("### Trivy assessment: FAIL")
+              summary.append("")
+              summary.append(f"HIGH/CRITICAL findings: {len(findings)}")
+
+          else:
+              status = "PASS"
+
+              print("Package inventory detected.")
+              print("No HIGH/CRITICAL vulnerabilities found.")
+
+              summary.append("### Trivy assessment: PASS")
+              summary.append("")
+              summary.append("Package inventory detected.")
+              summary.append("No HIGH/CRITICAL vulnerabilities found.")
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as file:
+              file.write("\n".join(summary) + "\n")
+
+          print(f"SCAN_COVERAGE={status}")
+
+          if status in {"FAIL", "INCONCLUSIVE"}:
+              sys.exit(1)
+
+          # INCONCLUSIVE is explicitly reported as a warning.
+          # It is not represented as a clean vulnerability scan.
+          PY
+
+      - name: Upload Trivy report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: trivy-report
+          path: report/trivy-report.json
+          if-no-files-found: warn
+          retention-days: 7
+
+  publish:
+    name: Publish image to GitLab Registry
+    needs:
+      - lint
+      - build-and-test
+      - security
+
+    if: >-
+      github.event_name == 'push' ||
+      (github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main')
+
+    runs-on: ubuntu-24.04
+
+    outputs:
+      image_ref: ${{ steps.publish-image.outputs.image_ref }}
+
+    steps:
+      - name: Download tested image
+        uses: actions/download-artifact@v8
+        with:
+          name: module-08-image
+          path: ./image
+
+      - name: Load and publish image
+        id: publish-image
+        env:
+          GITLAB_REGISTRY_USER: ${{ secrets.GITLAB_REGISTRY_USER }}
+          GITLAB_REGISTRY_PASSWORD: ${{ secrets.GITLAB_REGISTRY_PASSWORD }}
+        run: |
+          set -Eeuo pipefail
+
+          : "${GITLAB_REGISTRY_USER:?Missing GITLAB_REGISTRY_USER secret}"
+          : "${GITLAB_REGISTRY_PASSWORD:?Missing GITLAB_REGISTRY_PASSWORD secret}"
+
+          docker load --input ./image/image.tar
+
+          printf '%s' "$GITLAB_REGISTRY_PASSWORD" | \
+            docker login "$REGISTRY" \
+              --username "$GITLAB_REGISTRY_USER" \
+              --password-stdin
+
+          FULL_TAG="$GITHUB_SHA"
+          IMAGE_REF="$REGISTRY_IMAGE:$FULL_TAG"
+
+          docker tag "$LOCAL_IMAGE" "$IMAGE_REF"
+          docker push "$IMAGE_REF"
+
+          if [ "$GITHUB_REF" = "refs/heads/main" ]; then
+              docker tag "$LOCAL_IMAGE" "$REGISTRY_IMAGE:latest"
+              docker push "$REGISTRY_IMAGE:latest"
+          else
+              SHORT_TAG="${GITHUB_SHA:0:8}"
+
+              docker tag "$LOCAL_IMAGE" "$REGISTRY_IMAGE:$SHORT_TAG"
+              docker push "$REGISTRY_IMAGE:$SHORT_TAG"
+          fi
+
+          echo "image_ref=$IMAGE_REF" >> "$GITHUB_OUTPUT"
+
+          echo "Published image: $IMAGE_REF"
+
+  test-image:
+    name: Test image from GitLab Registry
+    needs: publish
+
+    if: needs.publish.result == 'success'
+
+    runs-on: ubuntu-24.04
+
+    env:
+      IMAGE_REF: ${{ needs.publish.outputs.image_ref }}
+
+    steps:
+      - name: Authenticate to GitLab Registry
+        env:
+          GITLAB_REGISTRY_USER: ${{ secrets.GITLAB_REGISTRY_USER }}
+          GITLAB_REGISTRY_PASSWORD: ${{ secrets.GITLAB_REGISTRY_PASSWORD }}
+        run: |
+          set -Eeuo pipefail
+
+          printf '%s' "$GITLAB_REGISTRY_PASSWORD" | \
+            docker login "$REGISTRY" \
+              --username "$GITLAB_REGISTRY_USER" \
+              --password-stdin
+
+      - name: Pull and test published image
+        run: |
+          set -Eeuo pipefail
+
+          CONTAINER=module-08-registry-test
+
+          docker pull "$IMAGE_REF"
+
+          ACTUAL_USER=$(docker image inspect "$IMAGE_REF" \
+            --format '{{.Config.User}}')
+
+          echo "Container user: $ACTUAL_USER"
+
+          test "$ACTUAL_USER" = "65534:65534"
+
+          docker rm --force "$CONTAINER" 2>/dev/null || true
+
+          cleanup() {
+            docker logs "$CONTAINER" || true
+            docker rm --force "$CONTAINER" >/dev/null 2>&1 || true
+          }
+
+          trap cleanup EXIT
+
+          docker run --detach \
+            --name "$CONTAINER" \
+            "$IMAGE_REF" >/dev/null
+
+          ready=false
+
+          for attempt in $(seq 1 30); do
+            if docker exec "$CONTAINER" \
+              wget -q -O /dev/null \
+              http://127.0.0.1:9510/metrics; then
+              ready=true
+              break
+            fi
+
+            sleep 2
+          done
+
+          if [ "$ready" != "true" ]; then
+            echo "Registry image readiness check failed after ${attempt} attempts"
+            exit 1
+          fi
+
+          docker exec "$CONTAINER" \
+            wget -q -O - \
+            http://127.0.0.1:9510/metrics > registry-metrics.txt
+
+          grep -q '^# TYPE dummy_ci_requests counter$' registry-metrics.txt
+          grep -q '^# TYPE dummy_ci_random_value gauge$' registry-metrics.txt
+          grep -q 'environment="test"' registry-metrics.txt
+
+          echo "Registry image integration test passed."
+
+      - name: Upload Registry test evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: registry-test-metrics
+          path: registry-metrics.txt
+          if-no-files-found: warn
+          retention-days: 7
+
+  deploy:
+    name: Simulated deployment
+    needs:
+      - publish
+      - test-image
+
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      inputs.deploy == true
+
+    runs-on: ubuntu-24.04
+
+    env:
+      IMAGE_REF: ${{ needs.publish.outputs.image_ref }}
+
+    environment: production
+
+    steps:
+      - name: Simulate deployment
+        run: |
+          echo "Simulated deployment of $IMAGE_REF to production"
+          echo "Deployment completed successfully."

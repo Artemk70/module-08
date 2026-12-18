@@ -73,6 +73,8 @@ curl --fail --silent http://127.0.0.1:9510/metrics
 # Останавливает и автоматически удаляет локальный тестовый контейнер.
 docker stop dummy-exporter-local
 
+```
+
 ## Публикация изменений
 
 Изменения упражнения оформляются отдельными коммитами в ветке `exercise-2-dummy-exporter-ci` и попадают в `main` через Merge Request.
