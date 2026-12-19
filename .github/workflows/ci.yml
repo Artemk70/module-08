@@ -42,8 +42,7 @@ jobs:
           docker run --rm \
             --volume "$PWD:/workspace:ro" \
             hadolint/hadolint:v2.16.1-debian \
-            /workspace/Dockerfile
-
+            hadolint /workspace/Dockerfile
   build-and-test:
     name: Build and local integration test
     needs: lint
